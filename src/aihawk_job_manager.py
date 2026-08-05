@@ -6,13 +6,16 @@ from itertools import product
 from pathlib import Path
 
 from inputimeout import inputimeout, TimeoutOccurred
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
 
 import src.utils as utils
 from app_config import MINIMUM_WAIT_TIME
 from src.job import Job
 from src.aihawk_easy_applier import AIHawkEasyApplier
+from src.resume_keyword_extractor import extract_from_yaml, extract_from_pdf
 from loguru import logger
 import urllib.parse
 
@@ -50,7 +53,6 @@ class AIHawkJobManager:
         self.company_blacklist = parameters.get('company_blacklist', []) or []
         self.title_blacklist = parameters.get('title_blacklist', []) or []
         self.location_blacklist = parameters.get('location_blacklist', []) or []
-        self.positions = parameters.get('positions', [])
         self.locations = parameters.get('locations', [])
         self.apply_once_at_company = parameters.get('apply_once_at_company', False)
         self.base_search_url = self.get_base_search_url(parameters)
@@ -64,7 +66,41 @@ class AIHawkJobManager:
         self.resume_path = Path(resume_path) if resume_path and Path(resume_path).exists() else None
         self.output_file_directory = Path(parameters['outputFileDirectory'])
         self.env_config = EnvironmentKeys()
+
+        # Derive search keywords from resume if available
+        self.positions = self._derive_positions_from_resume(parameters)
         logger.debug("Parameters set successfully")
+
+    def _derive_positions_from_resume(self, parameters) -> list:
+        """Derive search keywords from resume (PDF or YAML).
+
+        Priority: PDF resume_path > plain_text_resume.yaml > hardcoded positions.
+        All processing is local — no cloud AI calls.
+        """
+        # Try PDF first
+        resume_pdf = parameters.get('resume_pdf_path')
+        if resume_pdf:
+            logger.info(f"Extracting search keywords from PDF resume: {resume_pdf}")
+            keywords = extract_from_pdf(resume_pdf)
+            if keywords:
+                logger.info(f"Derived {len(keywords)} keywords from PDF: {keywords}")
+                return keywords
+            logger.warning("PDF extraction yielded no keywords, falling back to YAML.")
+
+        # Fall back to plain_text_resume.yaml
+        yaml_content = parameters.get('plainTextResumeContent')
+        if yaml_content:
+            logger.info("Extracting search keywords from plain_text_resume.yaml")
+            keywords = extract_from_yaml(yaml_content)
+            if keywords:
+                logger.info(f"Derived {len(keywords)} keywords from YAML: {keywords}")
+                return keywords
+            logger.warning("YAML extraction yielded no keywords, falling back to config positions.")
+
+        # Fall back to hardcoded positions from config
+        config_positions = parameters.get('positions', [])
+        logger.info(f"Using config positions: {config_positions}")
+        return config_positions
 
     def set_gpt_answerer(self, gpt_answerer):
         logger.debug("Setting GPT answerer")
@@ -229,54 +265,95 @@ class AIHawkJobManager:
                 page_sleep += 1
 
     def get_jobs_from_page(self):
+        wait = WebDriverWait(self.driver, 10)
 
+        # Check for "no results" banner first
         try:
-
             no_jobs_element = self.driver.find_element(By.CLASS_NAME, 'jobs-search-two-pane__no-results-banner--expand')
             if 'No matching jobs found' in no_jobs_element.text or 'unfortunately, things aren' in self.driver.page_source.lower():
-                logger.debug("No matching jobs found on this page, skipping.")
+                logger.debug("No matching jobs found on this page (banner), skipping.")
                 return []
-
         except NoSuchElementException:
             pass
 
+        # Also check the small element for total results count (wodsuz pattern)
         try:
-            job_results = self.driver.find_element(By.CLASS_NAME, "jobs-search-results-list")
-            utils.scroll_slow(self.driver, job_results)
-            utils.scroll_slow(self.driver, job_results, step=300, reverse=True)
+            small_element = self.driver.find_element(By.XPATH, '//small')
+            small_text = small_element.text.strip()
+            if small_text and small_text.startswith('0'):
+                logger.debug("Total results count is 0, skipping.")
+                return []
+        except NoSuchElementException:
+            pass
 
+        # Primary selector: XPath with data-occludable-job-id (both reference repos)
+        try:
+            job_list_elements = wait.until(
+                EC.presence_of_all_elements_located((By.XPATH, "//li[@data-occludable-job-id]"))
+            )
+            if job_list_elements:
+                logger.debug(f"Found {len(job_list_elements)} job elements via data-occludable-job-id.")
+                self.driver.execute_script(
+                    'arguments[0].scrollIntoView({block: "center", behavior: "instant"});',
+                    job_list_elements[0]
+                )
+                time.sleep(0.5)
+                return job_list_elements
+        except TimeoutException:
+            logger.debug("Timeout waiting for data-occludable-job-id elements, trying fallbacks.")
+
+        # Fallback 1: XPath with jobs-search-results-list container
+        try:
+            container = self.driver.find_element(By.XPATH, "//div[contains(@class,'jobs-search-results-list')]")
+            self.driver.execute_script(
+                'arguments[0].scrollIntoView({block: "center", behavior: "instant"});', container
+            )
+            time.sleep(0.5)
+            job_list_elements = container.find_elements(By.TAG_NAME, 'li')
+            if job_list_elements:
+                logger.debug(f"Found {len(job_list_elements)} job elements via container fallback.")
+                return job_list_elements
+        except NoSuchElementException:
+            logger.debug("Fallback container not found.")
+
+        # Fallback 2: scaffold-layout container (original code pattern)
+        try:
             job_list_elements = self.driver.find_elements(By.CLASS_NAME, 'scaffold-layout__list-container')[
                 0].find_elements(By.CLASS_NAME, 'jobs-search-results__list-item')
-            if not job_list_elements:
-                logger.debug("No job class elements found on page, skipping.")
-                return []
+            if job_list_elements:
+                logger.debug(f"Found {len(job_list_elements)} job elements via scaffold-layout fallback.")
+                return job_list_elements
+        except (NoSuchElementException, IndexError):
+            logger.debug("Scaffold-layout fallback not found.")
 
-            return job_list_elements
-
-        except NoSuchElementException:
-            logger.debug("No job results found on the page.")
-            return []
-
-        except Exception as e:
-            logger.error(f"Error while fetching job elements: {e}")
-            return []
+        logger.debug("No job elements found on page after all attempts.")
+        return []
 
     def read_jobs(self):
+        wait = WebDriverWait(self.driver, 10)
+
         try:
             no_jobs_element = self.driver.find_element(By.CLASS_NAME, 'jobs-search-two-pane__no-results-banner--expand')
             if 'No matching jobs found' in no_jobs_element.text or 'unfortunately, things aren' in self.driver.page_source.lower():
                 raise Exception("No more jobs on this page")
         except NoSuchElementException:
             pass
-        
-        job_results = self.driver.find_element(By.CLASS_NAME, "jobs-search-results-list")
-        utils.scroll_slow(self.driver, job_results)
-        utils.scroll_slow(self.driver, job_results, step=300, reverse=True)
-        job_list_elements = self.driver.find_elements(By.CLASS_NAME, 'scaffold-layout__list-container')[0].find_elements(By.CLASS_NAME, 'jobs-search-results__list-item')
+
+        try:
+            job_list_elements = wait.until(
+                EC.presence_of_all_elements_located((By.XPATH, "//li[@data-occludable-job-id]"))
+            )
+        except TimeoutException:
+            try:
+                job_list_elements = self.driver.find_elements(By.CLASS_NAME, 'scaffold-layout__list-container')[
+                    0].find_elements(By.CLASS_NAME, 'jobs-search-results__list-item')
+            except (NoSuchElementException, IndexError):
+                raise Exception("No job class elements found on page")
+
         if not job_list_elements:
             raise Exception("No job class elements found on page")
-        job_list = [Job(*self.extract_job_information_from_tile(job_element)) for job_element in job_list_elements] 
-        for job in job_list:            
+        job_list = [Job(*self.extract_job_information_from_tile(job_element)) for job_element in job_list_elements]
+        for job in job_list:
             if self.is_blacklisted(job.title, job.company, job.link, job.location):
                 utils.printyellow(f"Blacklisted {job.title} at {job.company} in {job.location}, skipping...")
                 self.write_to_file(job, "skipped")
@@ -288,6 +365,8 @@ class AIHawkJobManager:
                 continue
 
     def apply_jobs(self):
+        wait = WebDriverWait(self.driver, 10)
+
         try:
             no_jobs_element = self.driver.find_element(By.CLASS_NAME, 'jobs-search-two-pane__no-results-banner--expand')
             if 'No matching jobs found' in no_jobs_element.text or 'unfortunately, things aren' in self.driver.page_source.lower():
@@ -296,8 +375,17 @@ class AIHawkJobManager:
         except NoSuchElementException:
             pass
 
-        job_list_elements = self.driver.find_elements(By.CLASS_NAME, 'scaffold-layout__list-container')[
-            0].find_elements(By.CLASS_NAME, 'jobs-search-results__list-item')
+        try:
+            job_list_elements = wait.until(
+                EC.presence_of_all_elements_located((By.XPATH, "//li[@data-occludable-job-id]"))
+            )
+        except TimeoutException:
+            try:
+                job_list_elements = self.driver.find_elements(By.CLASS_NAME, 'scaffold-layout__list-container')[
+                    0].find_elements(By.CLASS_NAME, 'jobs-search-results__list-item')
+            except (NoSuchElementException, IndexError):
+                logger.debug("No job class elements found on page, skipping")
+                return
 
         if not job_list_elements:
             logger.debug("No job class elements found on page, skipping")
@@ -451,18 +539,36 @@ class AIHawkJobManager:
         logger.debug("Extracting job information from tile")
         job_title, company, job_location, apply_method, link = "", "", "", "", ""
         try:
-            print(job_tile.get_attribute('outerHTML'))
-            job_title = job_tile.find_element(By.CLASS_NAME, 'job-card-list__title').find_element(By.TAG_NAME, 'strong').text
-            
-            link = job_tile.find_element(By.CLASS_NAME, 'job-card-list__title').get_attribute('href').split('?')[0]
-            company = job_tile.find_element(By.CLASS_NAME, 'job-card-container__primary-description').text
-            logger.debug(f"Job information extracted: {job_title} at {company}")
+            # Primary: get title link (a tag) from the job card
+            title_link = job_tile.find_element(By.TAG_NAME, 'a')
+            link = title_link.get_attribute('href')
+            if link:
+                link = link.split('?')[0]
+            job_title = title_link.text.split('\n')[0]
         except NoSuchElementException:
-            logger.warning("Some job information (title, link, or company) is missing.")
+            logger.warning("Title/link not found via <a> tag, trying class-based selectors.")
+            try:
+                job_title = job_tile.find_element(By.CLASS_NAME, 'job-card-list__title').find_element(By.TAG_NAME, 'strong').text
+                link = job_tile.find_element(By.CLASS_NAME, 'job-card-list__title').get_attribute('href').split('?')[0]
+            except NoSuchElementException:
+                logger.warning("Job title and link could not be extracted.")
+
         try:
-            job_location = job_tile.find_element(By.CLASS_NAME, 'job-card-container__metadata-item').text
+            company = job_tile.find_element(By.CLASS_NAME, 'artdeco-entity-lockup__subtitle').text
         except NoSuchElementException:
-            logger.warning("Job location is missing.")
+            try:
+                company = job_tile.find_element(By.CLASS_NAME, 'job-card-container__primary-description').text
+            except NoSuchElementException:
+                logger.warning("Company name is missing.")
+
+        try:
+            job_location = job_tile.find_element(By.CLASS_NAME, 'artdeco-entity-lockup__caption').text
+        except NoSuchElementException:
+            try:
+                job_location = job_tile.find_element(By.CLASS_NAME, 'job-card-container__metadata-item').text
+            except NoSuchElementException:
+                logger.warning("Job location is missing.")
+
         try:
             apply_method = job_tile.find_element(By.CLASS_NAME, 'job-card-container__apply-method').text
         except NoSuchElementException:

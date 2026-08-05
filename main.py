@@ -1,6 +1,8 @@
 import os
 import re
 import sys
+import json
+from datetime import datetime, timedelta
 from pathlib import Path
 import yaml
 import click
@@ -19,6 +21,93 @@ from loguru import logger
 
 # Suppress stderr only during specific operations
 original_stderr = sys.stderr
+
+_RESUME_PROMPT_STATE_FILE = Path("data_folder/resume_prompt_state.json")
+_RESUME_PROMPT_INTERVAL_DAYS = 30
+
+
+def _load_resume_prompt_state() -> dict:
+    if _RESUME_PROMPT_STATE_FILE.exists():
+        try:
+            with open(_RESUME_PROMPT_STATE_FILE, "r") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, IOError):
+            pass
+    return {"last_prompted": None, "resume_path": ""}
+
+
+def _save_resume_prompt_state(state: dict):
+    with open(_RESUME_PROMPT_STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def _should_prompt_resume_update() -> bool:
+    state = _load_resume_prompt_state()
+    last = state.get("last_prompted")
+    if not last:
+        return True
+    try:
+        last_date = datetime.fromisoformat(last)
+        return datetime.now() - last_date > timedelta(days=_RESUME_PROMPT_INTERVAL_DAYS)
+    except ValueError:
+        return True
+
+
+def _prompt_resume_path(config_path: Path) -> str:
+    """Ask the user if they want to update their resume PDF path.
+
+    Returns the resume path string (may be empty if declined).
+    Also writes the choice back to config.yaml.
+    """
+    # Read current config to show existing path
+    current_resume_path = ""
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        current_resume_path = cfg.get("resume_path", "")
+    except Exception:
+        pass
+
+    display = current_resume_path if current_resume_path else "(none set)"
+    print(f"\n--- Resume Path Update ---")
+    print(f"Current resume path: {display}")
+    print("The bot can derive job search keywords from your resume PDF.")
+    print("Your resume data stays LOCAL — no cloud AI calls.\n")
+
+    choice = input("Update resume path? [y/N]: ").strip().lower()
+    if choice != "y":
+        # Record that we prompted, keep existing path
+        state = _load_resume_prompt_state()
+        state["last_prompted"] = datetime.now().isoformat()
+        _save_resume_prompt_state(state)
+        return current_resume_path
+
+    new_path = input("Enter full path to resume PDF (or empty to clear): ").strip()
+    # Remove surrounding quotes if present
+    new_path = new_path.strip('"').strip("'")
+
+    if new_path and not Path(new_path).exists():
+        print(f"Warning: File not found at '{new_path}'. Keeping current path.")
+        return current_resume_path
+
+    # Write back to config.yaml
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        cfg["resume_path"] = new_path
+        with open(config_path, "w", encoding="utf-8") as f:
+            yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+        print(f"Resume path updated to: {new_path or '(cleared)'}")
+    except Exception as e:
+        logger.warning(f"Failed to write resume path to config: {e}")
+
+    # Record prompt time
+    state = _load_resume_prompt_state()
+    state["last_prompted"] = datetime.now().isoformat()
+    state["resume_path"] = new_path
+    _save_resume_prompt_state(state)
+
+    return new_path
 
 class ConfigError(Exception):
     pass
@@ -107,9 +196,9 @@ class ConfigValidator:
         return parameters
 
     @staticmethod
-    def validate_secrets(secrets_yaml_path: Path) -> str:
+    def validate_secrets(secrets_yaml_path: Path) -> dict:
         secrets = ConfigValidator.validate_yaml_file(secrets_yaml_path)
-        mandatory_secrets = ['llm_api_key']
+        mandatory_secrets = ['llm_api_key', 'linkedin_email', 'linkedin_password']
 
         for secret in mandatory_secrets:
             if secret not in secrets:
@@ -117,7 +206,11 @@ class ConfigValidator:
 
         if not secrets['llm_api_key']:
             raise ConfigError(f"llm_api_key cannot be empty in secrets file {secrets_yaml_path}.")
-        return secrets['llm_api_key']
+        if not secrets['linkedin_email']:
+            raise ConfigError(f"linkedin_email cannot be empty in secrets file {secrets_yaml_path}.")
+        if not secrets['linkedin_password']:
+            raise ConfigError(f"linkedin_password cannot be empty in secrets file {secrets_yaml_path}.")
+        return secrets
 
 class FileManager:
     @staticmethod
@@ -157,24 +250,29 @@ def init_browser() -> webdriver.Chrome:
     except Exception as e:
         raise RuntimeError(f"Failed to initialize browser: {str(e)}")
 
-def create_and_run_bot(parameters, llm_api_key):
+def create_and_run_bot(parameters, secrets):
     try:
         style_manager = StyleManager()
         resume_generator = ResumeGenerator()
         with open(parameters['uploads']['plainTextResume'], "r", encoding='utf-8') as file:
             plain_text_resume = file.read()
         resume_object = Resume(plain_text_resume)
-        resume_generator_manager = FacadeManager(llm_api_key, style_manager, resume_generator, resume_object, Path("data_folder/output"))
+        resume_generator_manager = FacadeManager(secrets['llm_api_key'], style_manager, resume_generator, resume_object, Path("data_folder/output"))
         
         # Run the resume generator manager's functions
         resume_generator_manager.choose_style()
         
         job_application_profile_object = JobApplicationProfile(plain_text_resume)
         
+        # Pass resume data for keyword extraction
+        parameters['plainTextResumeContent'] = plain_text_resume
+        resume_pdf_path = parameters.get('resume_path', '')
+        parameters['resume_pdf_path'] = resume_pdf_path if resume_pdf_path and Path(resume_pdf_path).exists() else None
+        
         browser = init_browser()
-        login_component = AIHawkAuthenticator(browser)
+        login_component = AIHawkAuthenticator(browser, secrets['linkedin_email'], secrets['linkedin_password'])
         apply_component = AIHawkJobManager(browser)
-        gpt_answerer_component = GPTAnswerer(parameters, llm_api_key)
+        gpt_answerer_component = GPTAnswerer(parameters, secrets['llm_api_key'])
         bot = AIHawkBotFacade(login_component, apply_component)
         bot.set_job_application_profile_and_resume(job_application_profile_object, resume_object)
         bot.set_gpt_answerer_and_resume_generator(gpt_answerer_component, resume_generator_manager)
@@ -197,17 +295,33 @@ def create_and_run_bot(parameters, llm_api_key):
 @click.option('--collect', is_flag=True, help="Only collects data job information into data.json file")
 def main(collect: False, resume: Path = None):
     try:
+        data_folder = Path("data_folder/output").mkdir(parents=True, exist_ok=True)
         data_folder = Path("data_folder")
         secrets_file, config_file, plain_text_resume_file, output_folder = FileManager.validate_data_folder(data_folder)
         
         parameters = ConfigValidator.validate_config(config_file)
-        llm_api_key = ConfigValidator.validate_secrets(secrets_file)
+        secrets = ConfigValidator.validate_secrets(secrets_file)
+        
+        # Resume path update prompt (first run + every 30 days)
+        if _should_prompt_resume_update():
+            prompted_path = _prompt_resume_path(config_file)
+            # Re-read config after potential update
+            parameters = ConfigValidator.validate_config(config_file)
+            if prompted_path:
+                parameters['resume_path'] = prompted_path
+        else:
+            # Use existing resume_path from config
+            parameters['resume_path'] = parameters.get('resume_path', '')
+
+        # CLI --resume flag overrides config
+        if resume:
+            parameters['resume_path'] = str(resume)
         
         parameters['uploads'] = FileManager.file_paths_to_dict(resume, plain_text_resume_file)
         parameters['outputFileDirectory'] = output_folder
         parameters['collectMode'] = collect
         
-        create_and_run_bot(parameters, llm_api_key)
+        create_and_run_bot(parameters, secrets)
     except ConfigError as ce:
         logger.error(f"Configuration error: {str(ce)}")
         logger.error(f"Refer to the configuration guide for troubleshooting: https://github.com/feder-cr/Auto_Jobs_Applier_AIHawk?tab=readme-ov-file#configuration {str(ce)}")

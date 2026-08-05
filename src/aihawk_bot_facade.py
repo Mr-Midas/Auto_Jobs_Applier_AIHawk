@@ -68,19 +68,25 @@ class AIHawkBotFacade:
     def start_login(self):
         logger.debug("Starting login process")
         self.state.validate_state(['credentials_set'])
-        self.login_component.start()
-        self.state.logged_in = True
-        logger.debug("Login process completed successfully")
+        success = self.login_component.start()
+        self.state.logged_in = success
+        logger.debug("Login process completed")
 
     def start_apply(self):
         logger.debug("Starting apply process")
         self.state.validate_state(['logged_in', 'job_application_profile_set', 'gpt_answerer_set', 'parameters_set'])
+        if not self.state.logged_in:
+            logger.error("Not logged in. Cannot start job application.")
+            return
         self.apply_component.start_applying()
         logger.debug("Apply process started successfully")
         
     def start_collect_data(self):
         logger.debug("Starting collecting data process")
         self.state.validate_state(['logged_in', 'job_application_profile_set', 'gpt_answerer_set', 'parameters_set'])
+        if not self.state.logged_in:
+            logger.error("Not logged in. Cannot start collecting data.")
+            return
         self.apply_component.start_collecting_data()
         logger.debug("Collecting data process started successfully")
 
