@@ -92,7 +92,8 @@ class AIHawkAuthenticator:
             sign_in_button.click()
             logger.info("Clicked sign in button, waiting for login to complete...")
 
-            time.sleep(3)
+            time.sleep(5)
+            logger.debug(f"After sign-in click, current URL: {self.driver.current_url}")
 
             if self.handle_security_check():
                 return self.is_logged_in()
@@ -130,37 +131,51 @@ class AIHawkAuthenticator:
             self.driver.get('https://www.linkedin.com/feed')
             logger.debug("Checking if user is logged in...")
             
-            WebDriverWait(self.driver, 5).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, '.global-nav'))
-            )
+            # Wait for page to load
+            time.sleep(5)
             
-            if 'login' in self.driver.current_url:
-                logger.debug("Redirected to login page. User is not logged in.")
+            url = self.driver.current_url
+            
+            # If redirected to login page, definitely not logged in
+            if 'login' in url or 'checkpoint' in url:
+                logger.debug(f"Redirected to {url}. User is not logged in.")
                 return False
             
-            buttons = self.driver.find_elements(By.CLASS_NAME, 'share-box-feed-entry__trigger')
-            logger.debug(f"Found {len(buttons)} 'Start a post' buttons")
-
-            for i, button in enumerate(buttons):
-                logger.debug(f"Button {i + 1} text: {button.text.strip()}")
-
-            if any(button.text.strip().lower() == 'start a post' for button in buttons):
-                logger.info("Found 'Start a post' button indicating user is logged in.")
+            # If we're on the feed page, we're likely logged in
+            if '/feed' in url:
+                logger.info("On feed page, user appears logged in.")
                 return True
-
-            profile_img_elements = self.driver.find_elements(By.XPATH, "//img[contains(@alt, 'Photo of')]")
-            if profile_img_elements:
-                logger.info("Profile image found. Assuming user is logged in.")
-                return True
-
-            nav_elements = self.driver.find_elements(By.CSS_SELECTOR, '.global-nav__me')
-            if nav_elements:
-                logger.info("Navigation element found. Assuming user is logged in.")
-                return True
-
-            logger.info("Did not find 'Start a post' button or profile image. User might not be logged in.")
+            
+            # Try multiple selectors for logged-in indicators
+            logged_in_selectors = [
+                '.global-nav',
+                '.global-nav__me',
+                'button[aria-label="Start a post"]',
+                '.share-box-feed-entry__trigger',
+                'img[alt*="Photo of"]',
+                'img[alt*="profile photo"]',
+                'nav',
+                '.scaffold-layout__content',
+            ]
+            
+            for selector in logged_in_selectors:
+                try:
+                    elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    if elements:
+                        logger.info(f"Found logged-in indicator: {selector}")
+                        return True
+                except Exception:
+                    pass
+            
+            # Check for "Start a post" button by text
+            for btn in self.driver.find_elements(By.TAG_NAME, 'button'):
+                if btn.is_displayed() and 'start a post' in btn.text.strip().lower():
+                    logger.info("Found 'Start a post' button, user is logged in.")
+                    return True
+            
+            logger.info("No logged-in indicators found.")
             return False
 
-        except TimeoutException:
-            logger.error("Page elements took too long to load or were not found.")
+        except Exception as e:
+            logger.error(f"Error checking login status: {e}")
             return False

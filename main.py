@@ -259,9 +259,6 @@ def create_and_run_bot(parameters, secrets):
         resume_object = Resume(plain_text_resume)
         resume_generator_manager = FacadeManager(secrets['llm_api_key'], style_manager, resume_generator, resume_object, Path("data_folder/output"))
         
-        # Run the resume generator manager's functions
-        resume_generator_manager.choose_style()
-        
         job_application_profile_object = JobApplicationProfile(plain_text_resume)
         
         # Pass resume data for keyword extraction
