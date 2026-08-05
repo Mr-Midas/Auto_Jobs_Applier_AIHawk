@@ -39,9 +39,13 @@ class AIHawkAuthenticator:
         logger.info("Navigating to the LinkedIn login page...")
         self.driver.get("https://www.linkedin.com/login")
         
+        # LinkedIn's JS-heavy page needs time to render
+        time.sleep(5)
+
+        # Check for visible email field
         try:
-            WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located((By.ID, "username"))
+            WebDriverWait(self.driver, 20).until(
+                lambda d: len([e for e in d.find_elements(By.CSS_SELECTOR, "input[type='email'], input[autocomplete='username'], #username") if e.is_displayed()]) > 0
             )
             logger.debug("Login page loaded successfully.")
         except TimeoutException:
@@ -49,17 +53,42 @@ class AIHawkAuthenticator:
             return False
 
         try:
-            username_field = self.driver.find_element(By.ID, "username")
+            # Get the VISIBLE email field (LinkedIn has duplicate hidden fields)
+            username_field = None
+            for el in self.driver.find_elements(By.CSS_SELECTOR, "input[type='email'], input[autocomplete='username'], #username"):
+                if el.is_displayed():
+                    username_field = el
+                    break
+            if not username_field:
+                logger.error("No visible username field found.")
+                return False
             username_field.clear()
             username_field.send_keys(self.email)
             logger.debug(f"Entered username: {self.email}")
 
-            password_field = self.driver.find_element(By.ID, "password")
+            # Get the VISIBLE password field
+            password_field = None
+            for el in self.driver.find_elements(By.CSS_SELECTOR, "input[type='password'], #password"):
+                if el.is_displayed():
+                    password_field = el
+                    break
+            if not password_field:
+                logger.error("No visible password field found.")
+                return False
             password_field.clear()
             password_field.send_keys(self.password)
             logger.debug("Entered password.")
 
-            sign_in_button = self.driver.find_element(By.CSS_SELECTOR, "button[type='submit']")
+            # LinkedIn no longer uses <form> or button[type='submit']
+            # The sign-in button is a <button> with text "Sign in"
+            sign_in_button = None
+            for btn in self.driver.find_elements(By.TAG_NAME, 'button'):
+                if btn.is_displayed() and btn.text.strip().lower() == 'sign in':
+                    sign_in_button = btn
+                    break
+            if not sign_in_button:
+                logger.error("Could not find 'Sign in' button.")
+                return False
             sign_in_button.click()
             logger.info("Clicked sign in button, waiting for login to complete...")
 
